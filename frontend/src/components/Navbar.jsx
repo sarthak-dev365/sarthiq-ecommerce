@@ -58,15 +58,19 @@ function Navbar() {
                 <Link to="/products">Products</Link>
                 <Link to="/categories">Categories</Link>
                 <Link to="/orders">My Orders</Link>
+                {user?.role === "admin" && <Link to="/admin">Admin</Link>}
             </nav>
 
             <div className="navbar-actions">
                 {isAuthenticated ? (
                     <>
                         {firstName && (
-                            <span style={{ color: "#c7d2fe", fontSize: "13px", fontWeight: 600 }}>
+                            <Link
+                                to="/profile"
+                                style={{ color: "#c7d2fe", fontSize: "13px", fontWeight: 600 }}
+                            >
                                 Hi, {firstName}
-                            </span>
+                            </Link>
                         )}
                         <button
                             type="button"

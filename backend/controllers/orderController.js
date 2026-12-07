@@ -2,8 +2,51 @@ const mongoose = require("mongoose");
 const Order = require("../models/orderModel");
 const { Product } = require('../models/productModel');
 const Payment = require('../models/paymentModel');
+const { reserveStock, releaseStock } = require('../utils/stock');
+const { getRazorpayInstance, getRazorpayErrorMessage } = require('../utils/razorpay');
 
 const VALID_METHODS = ['COD', 'CARD', 'UPI', 'NET_BANKING', 'WALLET'];
+const VALID_ORDER_STATUSES = ['Processing', 'Placed', 'Shipped', 'Delivered', 'Cancelled', 'Returned'];
+
+async function processOrderCancellation(order) {
+    const shouldRestoreStock =
+        order.paymentInfo.method === 'COD' || order.paymentInfo.status === 'PAID';
+
+    if (order.paymentInfo.status === 'PAID') {
+        if (order.paymentInfo.method !== 'COD') {
+            const paidPayment = await Payment.findOne({
+                order: order._id,
+                status: 'SUCCESS'
+            });
+
+            if (paidPayment?.gatewayPaymentId && process.env.RAZORPAY_KEY_ID && process.env.RAZORPAY_KEY_SECRET) {
+                const razorpay = getRazorpayInstance();
+                await razorpay.payments.refund(paidPayment.gatewayPaymentId, {
+                    amount: Math.round(order.totalPrice * 100),
+                    notes: { orderId: order._id.toString(), reason: 'Order cancelled' }
+                });
+            }
+        }
+
+        order.paymentInfo.status = 'REFUNDED';
+        await Payment.updateMany(
+            { order: order._id, status: 'SUCCESS' },
+            { $set: { status: 'REFUNDED' } }
+        );
+    } else {
+        await Payment.updateMany(
+            { order: order._id, status: 'PENDING' },
+            { $set: { status: 'FAILED', failureReason: 'Order cancelled' } }
+        );
+    }
+
+    order.orderStatus = "Cancelled";
+    await order.save();
+
+    if (shouldRestoreStock) {
+        await releaseStock(order.orderItems);
+    }
+}
 
 exports.newOrder = async (req, res) => {
     try {
@@ -99,9 +142,19 @@ exports.newOrder = async (req, res) => {
             }
         });
 
-        // COD creates a pending payment record immediately and reserves stock;
+        // COD creates a pending payment record immediately and atomically reserves stock;
         // online payments create the gateway order & payment record via /api/payment/create.
         if (paymentInfo.method === 'COD') {
+            try {
+                await reserveStock(orderItemsToProceed);
+            } catch (stockError) {
+                await Order.findByIdAndDelete(order._id).catch(() => {});
+                return res.status(stockError.statusCode || 400).json({
+                    success: false,
+                    message: stockError.message
+                });
+            }
+
             await Payment.create({
                 order: order._id,
                 user: req.user.id,
@@ -109,12 +162,6 @@ exports.newOrder = async (req, res) => {
                 method: 'COD',
                 status: 'PENDING',
             });
-
-            await Promise.all(
-                orderItemsToProceed.map((item) =>
-                    Product.findByIdAndUpdate(item.product, { $inc: { stock: -item.quantity } })
-                )
-            );
         }
 
         res.status(201).json({
@@ -215,32 +262,7 @@ exports.cancelOrder = async (req, res) => {
             });
         }
 
-        const shouldRestoreStock =
-            order.paymentInfo.method === 'COD' || order.paymentInfo.status === 'PAID';
-
-        if (order.paymentInfo.status === 'PAID') {
-            order.paymentInfo.status = 'REFUNDED';
-            await Payment.updateMany(
-                { order: order._id, status: 'SUCCESS' },
-                { $set: { status: 'REFUNDED' } }
-            );
-        } else {
-            await Payment.updateMany(
-                { order: order._id, status: 'PENDING' },
-                { $set: { status: 'FAILED', failureReason: 'Order cancelled by user' } }
-            );
-        }
-
-        order.orderStatus = "Cancelled";
-        await order.save();
-
-        if (shouldRestoreStock) {
-            await Promise.all(
-                order.orderItems.map((item) =>
-                    Product.findByIdAndUpdate(item.product, { $inc: { stock: item.quantity } })
-                )
-            );
-        }
+        await processOrderCancellation(order);
 
         res.status(200).json({
             success: true,
@@ -250,7 +272,90 @@ exports.cancelOrder = async (req, res) => {
     } catch (error) {
         res.status(500).json({
             success: false,
+            message: getRazorpayErrorMessage(error, error.message)
+        });
+    }
+};
+
+exports.getAllOrdersAdmin = async (req, res) => {
+    try {
+        const orders = await Order.find({})
+            .populate("user", "name email phone")
+            .populate("orderItems.product", "name image stock")
+            .sort({ createdAt: -1 });
+
+        res.status(200).json({
+            success: true,
+            count: orders.length,
+            orders
+        });
+    } catch (error) {
+        res.status(500).json({
+            success: false,
             message: error.message
+        });
+    }
+};
+
+exports.updateOrderStatusAdmin = async (req, res) => {
+    try {
+        if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+            return res.status(400).json({
+                success: false,
+                message: "Invalid order ID"
+            });
+        }
+
+        const { orderStatus } = req.body || {};
+        if (!VALID_ORDER_STATUSES.includes(orderStatus)) {
+            return res.status(400).json({
+                success: false,
+                message: `Invalid orderStatus. Allowed values: ${VALID_ORDER_STATUSES.join(", ")}`
+            });
+        }
+
+        const order = await Order.findById(req.params.id);
+        if (!order) {
+            return res.status(404).json({
+                success: false,
+                message: "Order not found"
+            });
+        }
+
+        if (orderStatus === "Cancelled" && order.orderStatus !== "Cancelled") {
+            await processOrderCancellation(order);
+            return res.status(200).json({
+                success: true,
+                message: "Order cancelled and processed successfully",
+                order
+            });
+        }
+
+        order.orderStatus = orderStatus;
+
+        if (orderStatus === "Delivered") {
+            order.deliveredAt = order.deliveredAt || new Date();
+            if (order.paymentInfo.method === "COD" && order.paymentInfo.status !== "PAID") {
+                order.paymentInfo.status = "PAID";
+                order.paidAt = order.paidAt || new Date();
+                await Payment.updateMany(
+                    { order: order._id, method: "COD", status: "PENDING" },
+                    { $set: { status: "SUCCESS" } }
+                );
+            }
+        }
+
+        await order.save();
+
+        res.status(200).json({
+            success: true,
+            message: "Order delivery status updated",
+            order
+        });
+    } catch (error) {
+        res.status(500).json({
+            success: false,
+            message: getRazorpayErrorMessage(error, error.message)
         });
     }
 };
